@@ -82,6 +82,18 @@ describe("session grouping", () => {
     expect(store.getSession(side.sessionId)!.parent_id).toBe(main.id);
   });
 
+  test("a title request sent before the first turn is the side call, not the main session", () => {
+    // opencode sends its title request first, under the same session id and with as many messages as the turn.
+    const URL = "https://gateway.example.com/v1/responses";
+    const hdr = { request_headers: { "content-type": "application/json", "x-opencode-session": "ses_1" } };
+    const msg = (text: string) => [{ type: "message", role: "user", content: [{ type: "input_text", text }] }];
+    const title = store.ingest(event(URL, { model: "m", instructions: "You name conversations.", input: msg("Here is the first message: hi") }, {}, hdr));
+    const turn = store.ingest(event(URL, { model: "m", instructions: "You are an agent.", input: msg("hi"), tools: [{ type: "function", name: "bash", parameters: {} }] }, {}, hdr));
+
+    expect(store.getSession(turn.sessionId)).toMatchObject({ parent_id: null, child_count: 1 });
+    expect(store.getSession(title.sessionId)!.parent_id).toBe(turn.sessionId);
+  });
+
   test("a Zed title request stays a side call and the next turn continues the thread", () => {
     const URL = "https://cloud.zed.dev/completions?";
     const msg = (role: string, text: string) => ({ type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] });

@@ -30,6 +30,8 @@ export interface SessionRow {
   cost: number;
   /** Requests with usage but no known price. */
   unpriced: number;
+  /** 1 when any of its requests declared tools, which side calls don't. */
+  has_tools: number | null;
   pending: number;
   last_error: string | null;
   /** Stop reason of the latest request's response. */
@@ -67,6 +69,9 @@ const SESSION_WINDOW_S = 24 * 3600;
 const PARSER_VERSION = "2";
 /** Bump when `hash` changes, to recompute the stored message hashes and fingerprints. */
 const HASH_VERSION = "sha1";
+
+/** Whether any of a session's requests declared tools. Agent turns do; side calls such as title generation don't. */
+const HAS_TOOLS = `EXISTS (SELECT 1 FROM requests r WHERE r.session_id = sessions.id AND json_array_length(r.normalized, '$.tools') > 0)`;
 
 const placeholders = (ids: unknown[]) => ids.map(() => "?").join(",");
 
@@ -129,7 +134,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     this.addColumns("requests", { response_started_at: "REAL", cost: "REAL" });
-    this.addColumns("sessions", { client: "TEXT", cost: "REAL NOT NULL DEFAULT 0", unpriced: "INTEGER NOT NULL DEFAULT 0" });
+    this.addColumns("sessions", { client: "TEXT", cost: "REAL NOT NULL DEFAULT 0", unpriced: "INTEGER NOT NULL DEFAULT 0", has_tools: "INTEGER" });
     this.maintain();
   }
 
@@ -156,6 +161,7 @@ export class Store {
       if (reparse) this.rebuildTotals();
       if (hasRows && this.meta("hash_version") !== HASH_VERSION) this.rehash();
       this.backfillClients();
+      this.db.exec(`UPDATE sessions SET has_tools = ${HAS_TOOLS} WHERE has_tools IS NULL`);
       this.setMeta("parser_version", PARSER_VERSION);
       this.setMeta("hash_version", HASH_VERSION);
       this.setMeta("pricing_hash", this.pricing.hash);
@@ -290,11 +296,12 @@ export class Store {
             `UPDATE sessions SET request_count = request_count + 1, updated_at = max(updated_at, ?),
                title = CASE WHEN latest_msg_count = 0 AND ? IS NOT NULL THEN ? ELSE title END,
                model = coalesce(?, model), client = coalesce(client, ?),
+               has_tools = max(coalesce(has_tools, 0), ?),
                latest_request_id = CASE WHEN ? >= latest_msg_count THEN ? ELSE latest_request_id END,
                latest_msg_count = max(latest_msg_count, ?)
              WHERE id = ?`,
           )
-          .run(ev.started_at, retitle, retitle, n.model ?? null, client, n.messages.length, requestId, n.messages.length, sessionId);
+          .run(ev.started_at, retitle, retitle, n.model ?? null, client, n.tools.length ? 1 : 0, n.messages.length, requestId, n.messages.length, sessionId);
       }
 
       if (ev.state !== "pending") {
@@ -410,11 +417,13 @@ export class Store {
   /**
    * Each group's main session is its longest non-subagent conversation; every other session
    * with the same agent session id (subagents, side calls, threads started by /clear) is its child.
+   * Agent turns declare tools and side calls (title generation and the like) don't, so a session
+   * with tools wins first: a title request can be as long as the first turn, or longer.
    */
   private sessionsQuery(where: string) {
     return `WITH roots AS (
         SELECT session_id, id AS root_id FROM (
-          SELECT session_id, id, row_number() OVER (PARTITION BY session_id ORDER BY agent_id IS NOT NULL, latest_msg_count DESC, request_count DESC, id) AS rn
+          SELECT session_id, id, row_number() OVER (PARTITION BY session_id ORDER BY agent_id IS NOT NULL, coalesce(has_tools, 0) DESC, latest_msg_count DESC, request_count DESC, id) AS rn
           FROM sessions WHERE session_id IS NOT NULL
         ) WHERE rn = 1
       )
@@ -518,7 +527,8 @@ export class Store {
                cache_read_tokens = (SELECT coalesce(sum(json_extract(usage, '$.cacheRead')), 0) FROM requests r WHERE r.session_id = sessions.id),
                cache_write_tokens = (SELECT coalesce(sum(json_extract(usage, '$.cacheWrite')), 0) FROM requests r WHERE r.session_id = sessions.id),
                cost = (SELECT coalesce(sum(cost), 0) FROM requests r WHERE r.session_id = sessions.id),
-               unpriced = (SELECT count(*) FROM requests r WHERE r.session_id = sessions.id AND r.usage IS NOT NULL AND r.cost IS NULL)
+               unpriced = (SELECT count(*) FROM requests r WHERE r.session_id = sessions.id AND r.usage IS NOT NULL AND r.cost IS NULL),
+               has_tools = ${HAS_TOOLS}
              WHERE id IN (${placeholders(updated)})`,
           )
           .run(...updated, ...updated);
